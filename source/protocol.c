@@ -19,17 +19,18 @@ static long hex_field(const char *text, int digits) {
     return value;
 }
 
-// PAD <buttons:6> <lx:3> <ly:3> <rx:3> <ry:3>
-static bool parse_pad(const char *line, PadInput *pad) {
+// <buttons:6> <lx:3> <ly:3> <rx:3> <ry:3>, as in PAD and in song files.
+bool protocol_pad_fields(const char *fields, PadInput *pad) {
     static const int digits[5] = {6, 3, 3, 3, 3};
     long values[5];
-    const char *field = line + 4;
+    const char *field = fields;
     for (int i = 0; i < 5; i++) {
         if (i && *field++ != ' ') return false;
         values[i] = hex_field(field, digits[i]);
         if (values[i] < 0) return false;
         field += digits[i];
     }
+    if (*field) return false;
     if (values[0] & ~(long)PAD_BUTTON_MASK) return false;
     *pad = (PadInput){(uint32_t)values[0], (uint16_t)values[1], (uint16_t)values[2],
                       (uint16_t)values[3], (uint16_t)values[4]};
@@ -42,6 +43,14 @@ static int pace_field(const char *text, char end, int min, const char **next) {
     while (*text >= '0' && *text <= '9' && digits < 4) value = value * 10 + (*text++ - '0'), digits++;
     *next = text + 1;
     return digits && *text == end && value >= min && value <= PACE_MAX_MS ? value : -1;
+}
+
+// 1-3 decimal digits, 1..SONG_NUMBER_MAX, no sign or leading zero; 0 on anything else.
+static unsigned song_number(const char *text) {
+    unsigned value = 0, digits = 0;
+    if (*text == '0') return 0;
+    for (; *text >= '0' && *text <= '9' && digits < 4; text++, digits++) value = value * 10 + (unsigned)(*text - '0');
+    return digits && !*text && value <= SONG_NUMBER_MAX ? value : 0;
 }
 
 Command protocol_parse(const char *line) {
@@ -62,6 +71,16 @@ Command protocol_parse(const char *line) {
         cmd.type = CMD_RELEASE;
     } else if (!strcmp(line, "QUEUE")) {
         cmd.type = CMD_QUEUE;
+    } else if (!strcmp(line, "SONGS")) {
+        cmd.type = CMD_SONGS;
+    } else if (!strcmp(line, "STOP")) {
+        cmd.type = CMD_STOP;
+    } else if (!strcmp(line, "PLAYING")) {
+        cmd.type = CMD_PLAYING;
+    } else if (len > 5 && (!memcmp(line, "SONG ", 5) || !memcmp(line, "PLAY ", 5))) {
+        cmd.song = song_number(line + 5);
+        if (!cmd.song) return (Command){0};
+        cmd.type = line[0] == 'S' ? CMD_SONG : CMD_PLAY;
     } else if (len > 5 && !memcmp(line, "TYPE ", 5) && (len - 5) % 2 == 0 && (len - 5) / 2 <= TYPE_TEXT_MAX) {
         cmd.text_size = (uint8_t)((len - 5) / 2);
         for (size_t i = 0; i < cmd.text_size; i++) {
@@ -79,7 +98,7 @@ Command protocol_parse(const char *line) {
         cmd.gap_ms = (uint16_t)gap;
         cmd.type = CMD_PACE;
     } else if (len == 26 && !memcmp(line, "PAD ", 4)) {
-        if (!parse_pad(line, &cmd.pad)) return (Command){0};
+        if (!protocol_pad_fields(line + 4, &cmd.pad)) return (Command){0};
         cmd.type = CMD_PAD;
     } else if (len == 23 && !memcmp(line, "REPORT ", 7)) {
         for (int i = 0; i < 8; i++) {

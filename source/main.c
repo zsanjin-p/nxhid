@@ -8,6 +8,7 @@
 #include "commands.h"
 #include "server.h"
 #include "settings.h"
+#include "song.h"
 #include "usb_session.h"
 #include "web.h"
 
@@ -30,6 +31,23 @@ static void write_pad(const PadInput *input) {
 
 static uint8_t read_leds(void) { return usb_session_leds(); }
 
+static u64 milliseconds(void) { return armTicksToNs(armGetSystemTick()) / 1000000; }
+
+// The song player lives here so the protocol callbacks and the screen share it. It is large: static.
+static Player player;
+static Commands *host_commands;
+
+static unsigned song_count(void) { return player.count; }
+static const char *song_name(unsigned index) { return player.names[index]; }
+static bool song_play(unsigned index) {
+    if (R_FAILED(usb_fault) || !usb_session_ready()) return false;
+    return player_play(&player, host_commands, index, milliseconds());
+}
+static void song_stop(void) { player_stop(&player, host_commands); }
+static bool song_status(unsigned *index, uint32_t *elapsed, uint32_t *total) {
+    return player_status(&player, milliseconds(), index, elapsed, total);
+}
+
 static int requested_mode = -1;
 
 static bool request_mode(const char *name) {
@@ -43,7 +61,9 @@ static bool request_mode(const char *name) {
 }
 
 static InputSink sink = {.write_keyboard = write_keyboard, .write_pad = write_pad, .read_leds = read_leds,
-                         .keyboard_ready = usb_session_keyboard_ready, .set_mode = request_mode};
+                         .keyboard_ready = usb_session_keyboard_ready, .set_mode = request_mode,
+                         .song_count = song_count, .song_name = song_name, .song_play = song_play,
+                         .song_stop = song_stop, .song_status = song_status};
 
 static Result start_usb(UsbMode mode) {
     sink.keyboard = mode != USB_MODE_CONTROLLER;
@@ -52,8 +72,6 @@ static Result start_usb(UsbMode mode) {
     usb_fault = 0;
     return usb_session_init(mode);
 }
-
-static u64 milliseconds(void) { return armTicksToNs(armGetSystemTick()) / 1000000; }
 
 static char *load_page(size_t *size) {
     FILE *file = fopen(PAGE_PATH, "rb");
@@ -74,6 +92,17 @@ static const char *mode_title(UsbMode mode) {
     case USB_MODE_KEYBOARD: return "Keyboard only";
     default: return "Pro Controller only";
     }
+}
+
+// Why song `index` (0-based) did not start, for the screen.
+static void explain_song_failure(char *out, size_t size, unsigned index, bool ready) {
+    if (index >= player.count) snprintf(out, size, "No song to play. Put .nxs files in %s", SONG_DIR);
+    else if (!sink.pad) snprintf(out, size, "This USB mode has no controller. Press X to change it.");
+    else if (!ready) snprintf(out, size, "USB is not connected to the target yet.");
+    else if (player.last_error_line)
+        snprintf(out, size, "%s.nxs: %s (line %u)", player.names[index], song_load_message(player.last_error),
+                 player.last_error_line);
+    else snprintf(out, size, "%s.nxs: %s", player.names[index], song_load_message(player.last_error));
 }
 
 static void describe_pad(char *out, size_t size) {
@@ -99,6 +128,10 @@ int main(void) {
     bool sockets = false, network = false, usb = false, romfs = false, web_open = false;
     static Commands commands; // Holds the typing queues: too big for the stack.
     commands_init(&commands, &sink);
+    host_commands = &commands;
+    player_init(&player, SONG_DIR);
+    unsigned selected = 0;
+    bool drawn_playing = false, was_focused = true;
     Server server = {.listener = -1, .client = -1};
     WebServer web;
     Settings settings = settings_load(SETTINGS_PATH);
@@ -155,10 +188,33 @@ int main(void) {
         u64 down = focused ? padGetButtonsDown(&pad) : 0;
         if (down & HidNpadButton_Plus) break;
         if (down & HidNpadButton_B) {
+            bool was_playing = player.playing;
             server_drop(&server);
             if (web_open) web_drop(&web);
-            snprintf(message, sizeof(message), "Senders disconnected. Waiting for new connections.");
+            player_stop(&player, &commands);
+            snprintf(message, sizeof(message), was_playing ? "Song stopped. Senders disconnected."
+                                                           : "Senders disconnected. Waiting for new connections.");
         }
+        if (down & HidNpadButton_Down && player.count) selected = (selected + 1) % player.count;
+        if (down & HidNpadButton_Up && player.count) selected = (selected + player.count - 1) % player.count;
+        if (down & HidNpadButton_R) {
+            player_rescan(&player, &commands);
+            if (selected >= player.count) selected = player.count ? player.count - 1 : 0;
+            snprintf(message, sizeof(message), "Song list reloaded: %u found.", player.count);
+        }
+        if (down & HidNpadButton_A) {
+            if (player.playing) {
+                player_stop(&player, &commands);
+                snprintf(message, sizeof(message), "Song stopped.");
+            } else if (R_FAILED(usb_fault) || !usb_session_ready() ||
+                       !player_play(&player, &commands, selected, milliseconds())) {
+                explain_song_failure(message, sizeof(message), selected,
+                                     R_SUCCEEDED(usb_fault) && usb_session_ready());
+            } else {
+                message[0] = 0;
+            }
+        }
+        if (down) drawn_playing = false; // Any key press is allowed to redraw while a song plays.
         if (down & HidNpadButton_Y) {
             settings.web = !web_open;
             if (web_open) {
@@ -182,6 +238,7 @@ int main(void) {
         server_tick(&server, now, ready && focused);
         if (web_open) web_tick(&web, now, ready && focused);
         commands_tick(&commands, now);
+        player_tick(&player, &commands, now);
         // A sender's MODE request applies one tick later, once its OK has gone out.
         int next_mode = down & HidNpadButton_X ? (int)((mode + 1) % USB_MODE_COUNT) : pending_mode;
         pending_mode = requested_mode;
@@ -189,6 +246,7 @@ int main(void) {
         if (next_mode >= 0 && next_mode != (int)mode) {
             server_drop(&server);
             if (web_open) web_drop(&web);
+            player_stop(&player, &commands);
             usb_session_exit();
             usb = false;
             mode = (UsbMode)next_mode;
@@ -205,6 +263,7 @@ int main(void) {
             ready = false;
             server_drop(&server);
             if (web_open) web_drop(&web);
+            player_stop(&player, &commands);
             snprintf(message, sizeof(message), "USB reset (%08x). Reconnect senders once USB is ready.", usb_fault);
             usb_session_exit();
             usb = false;
@@ -217,7 +276,12 @@ int main(void) {
         }
         bool web_sender = web_open && web.client >= 0;
         if (server.client >= 0 || web_sender) message[0] = 0;
-        if (focused && now >= next_draw) {
+        // Redrawing the console takes several milliseconds and would make the notes uneven, so while a
+        // song plays the screen is drawn once and then left alone until a key, focus or the song's end.
+        if (focused && !was_focused) drawn_playing = false;
+        was_focused = focused;
+        if (focused && now >= next_draw && !(player.playing && drawn_playing)) {
+            drawn_playing = player.playing;
             next_draw = now + 250;
             u32 ip = 0;
             char address[32] = "Wi-Fi not connected";
@@ -228,6 +292,8 @@ int main(void) {
             if (!*status) {
                 if (!ready)
                     status = "Connect the Switch USB-C port directly to the target device.";
+                else if (player.playing)
+                    status = "Playing. The screen stays still while a song plays; A or B stops it.";
                 else if (server.client >= 0 || web_sender)
                     status = "Forwarding input.";
                 else if (!has_ip)
@@ -257,7 +323,15 @@ int main(void) {
             }
             printf("Controller:  %s\n", controller);
             printf("Inputs:      %lu\n\n", server.reports + (web_open ? web.reports : 0));
-            printf("X: USB mode   Y: web UI on/off   B: disconnect senders   +: exit\n\n%s\n", status);
+            if (player.count) printf("Songs:       %u in %s\n", player.count, SONG_DIR);
+            else printf("Songs:       none. Put .nxs files in %s\n", SONG_DIR);
+            unsigned first = selected > 2 ? selected - 2 : 0;
+            if (first + 6 > player.count) first = player.count > 6 ? player.count - 6 : 0;
+            for (unsigned i = first; i < player.count && i < first + 6; i++)
+                printf(" %c %2u %-32s%s\n", i == selected ? '>' : ' ', i + 1, player.names[i],
+                       player.playing && player.current == i ? " [playing]" : "");
+            printf("\nUp/Down: pick song   A: play/stop   R: reload song list\n");
+            printf("X: USB mode   Y: web UI on/off   B: stop all   +: exit\n\n%s\n", status);
             if (*note) printf("%s\n", note);
             printf("\nComputer or browser -> Wi-Fi -> Switch -> USB -> target device\n");
             consoleUpdate(NULL);

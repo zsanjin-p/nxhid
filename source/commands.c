@@ -38,6 +38,13 @@ bool commands_release(Commands *commands, Sender sender) {
     return deliver_keyboard(commands);
 }
 
+bool commands_set_pad(Commands *commands, Sender sender, const PadInput *input) {
+    if (!commands->sink->pad) return false;
+    commands->mixer.pad[sender] = *input;
+    deliver_pad(commands);
+    return true;
+}
+
 static void enqueue(Commands *commands, Sender sender, const uint8_t report[8], uint16_t ms) {
     KeyStep *step = &commands->queue[sender][(commands->head[sender] + commands->queued[sender]) % TYPE_QUEUE_LENGTH];
     memcpy(step->report, report, 8);
@@ -144,6 +151,29 @@ CommandResult commands_run(Commands *commands, Sender sender, const char *line, 
     case CMD_QUEUE:
         snprintf(reply, size, "QUEUE %u", commands->queued[sender]);
         return COMMAND_REPLY;
+    case CMD_SONGS:
+        snprintf(reply, size, "SONGS %u", sink->song_count ? sink->song_count() : 0u);
+        return COMMAND_REPLY;
+    case CMD_SONG:
+        if (!sink->song_count || !sink->song_name || c.song > sink->song_count()) snprintf(reply, size, "NONE");
+        else snprintf(reply, size, "SONG %u %s", c.song, sink->song_name(c.song - 1));
+        return COMMAND_REPLY;
+    case CMD_PLAY:
+        if (!sink->song_count || !sink->song_play || c.song > sink->song_count()) snprintf(reply, size, "NONE");
+        else snprintf(reply, size, sink->song_play(c.song - 1) ? "OK" : "FAIL");
+        return COMMAND_REPLY;
+    case CMD_STOP:
+        if (sink->song_stop) sink->song_stop();
+        snprintf(reply, size, "OK");
+        return COMMAND_REPLY;
+    case CMD_PLAYING: {
+        unsigned index = 0;
+        uint32_t elapsed = 0, total = 0;
+        if (!sink->song_status || !sink->song_status(&index, &elapsed, &total)) index = elapsed = total = 0;
+        else index++;
+        snprintf(reply, size, "PLAYING %u %lu %lu", index, (unsigned long)elapsed, (unsigned long)total);
+        return COMMAND_REPLY;
+    }
     case CMD_PACE:
         commands->hold_ms[sender] = c.hold_ms;
         commands->gap_ms[sender] = c.gap_ms;
