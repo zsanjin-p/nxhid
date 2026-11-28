@@ -1,11 +1,11 @@
 .SUFFIXES:
 .DEFAULT_GOAL := all
 
-TARGET := nxhid
+TARGET := nxhid-kvm
 BUILD := build
-APP_TITLE := NXHID Wi-Fi Keyboard
+APP_TITLE := NXHID KVM
 APP_AUTHOR := NXHID
-APP_VERSION := 0.2.0
+APP_VERSION := 0.3.0
 PYTHON ?= python3
 
 .PHONY: test clean
@@ -34,7 +34,7 @@ export OFILES := $(notdir $(patsubst %.c,%.o,$(wildcard source/*.c)))
 export INCLUDE := -I$(CURDIR)/include -I$(LIBNX)/include
 export LIBPATHS := -L$(LIBNX)/lib
 export LD := $(CC)
-export NROFLAGS := --icon=$(LIBNX)/default_icon.jpg --nacp=$(CURDIR)/$(TARGET).nacp
+export NROFLAGS := --icon=$(LIBNX)/default_icon.jpg --nacp=$(CURDIR)/$(TARGET).nacp --romfsdir=$(CURDIR)/romfs
 .PHONY: all $(BUILD) package
 all: $(BUILD)
 $(BUILD):
@@ -44,7 +44,7 @@ package: all
 	$(PYTHON) -B tools/package.py $(APP_VERSION)
 else
 all: $(OUTPUT).nro
-$(OUTPUT).nro: $(OUTPUT).elf $(OUTPUT).nacp
+$(OUTPUT).nro: $(OUTPUT).elf $(OUTPUT).nacp $(wildcard $(TOPDIR)/romfs/*)
 $(OUTPUT).elf: $(OFILES)
 -include $(OFILES:.o=.d)
 endif

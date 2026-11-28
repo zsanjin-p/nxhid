@@ -1,37 +1,117 @@
-# NXHID
+# NXHID KVM
 
-Turn a homebrew-enabled Nintendo Switch into a USB keyboard controlled over Wi-Fi.
+Turn a homebrew-enabled Nintendo Switch into a USB **keyboard and wired Pro
+Controller** for another device, driven over Wi-Fi from a computer or a browser.
 
-Originally made for [ns2jb](https://gitlab.com/pepsipu/ns2jb).
+Fork of [NXHID](https://github.com/hyln9/nxhid). The Pro Controller protocol is
+ported from [ns2-console](https://github.com/dougchansan/ns2-console)'s
+`esp32_pro` sketch; see [NOTICE](NOTICE).
 
 ```text
-Computer → Wi-Fi → Switch → USB-C → target device
+nxhid.py ── TCP 24872 ─┐
+                       ├─► Switch (NXHID KVM) ── USB-C ─► target: keyboard + Pro Controller
+browser ─── HTTP 8080 ─┘
 ```
 
 ## Setup
 
 You need a homebrew-enabled Switch running Horizon OS 5.0.0+, a USB data cable,
-and Python 3.8+ on the sender. The Switch and sender must share a LAN.
-Connections use TCP port `24872`.
+and a computer or phone on the same LAN.
 
-1. Copy `nxhid.nro` to `/switch/nxhid/nxhid.nro` on the SD card.
+1. Copy `nxhid-kvm.nro` to `/switch/nxhid-kvm/nxhid-kvm.nro` on the SD card.
 2. Hold **R** while launching a game to open Homebrew Menu in full application
-   mode, then launch NXHID. Album/applet mode is not supported.
+   mode, then launch NXHID KVM. Album/applet mode is not supported.
 3. Connect the Switch's own USB-C port directly to the target device.
-4. Wait for **Keyboard ready**, then use the Switch IP shown on screen.
+4. On a Switch target, enable **Pro Controller Wired Communication** in System
+   Settings → Controllers and Accessories.
+5. Open the web UI address shown on screen, or use `client/nxhid.py`.
 
-<p align="center">
-  <img src="docs/images/screenshot.jpg" alt="NXHID running on a Switch connected by USB to a Switch 2" width="480">
-  <br>
-  <em>Switch running NXHID connected to a Switch 2</em>
-</p>
+| Button | Action |
+|---|---|
+| **X** | Cycle USB mode (drops senders, re-enumerates); senders can also switch with `MODE <name>` |
+| **Y** | Web UI on/off, saved to `sdmc:/switch/nxhid-kvm/settings.txt` (default on) |
+| **B** | Disconnect senders and release everything they hold |
+| **+** | Exit |
 
-Keep NXHID open while forwarding. **B** disconnects the sender and releases keys;
-**+** exits. Only one sender can connect at a time.
+## USB modes
+
+| Mode | Target sees | Use |
+|---|---|---|
+| KVM (default) | `057E:2009` "Pro Controller" with a second, boot-keyboard interface | Both at once |
+| Keyboard | `1209:0001` NXHID keyboard (upstream identity) | Fallback if the target rejects KVM |
+| Controller | `057E:2009` Pro Controller only | Fallback if the target rejects KVM |
+
+KVM mode depends on the target binding both interfaces of one device; if it
+does not, use the fallback modes. In games the controller usually has to be
+Player 1 (Change Grip/Order). If the target never binds the keyboard, the
+controller keeps working and a sender that types is disconnected.
+
+## Senders
+
+One TCP sender (`nxhid.py`) and one browser can be connected at the same time.
+Each holds its own keys, buttons and sticks; the Switch sends their merge
+(keys and buttons combine, stick offsets add). Disconnecting releases only that
+sender's input. A second sender on the same transport is refused.
+
+## Web UI
+
+Open `http://<switch-ip>:8080/` **by IP address**. It has an on-screen Pro
+Controller with drag sticks, keyboard capture (keys go to the keyboard, or are
+mapped to controller buttons), a text box that types US-layout ASCII, and the
+target's Caps Lock state.
+
+- Physical gamepads use the browser Gamepad API, which most browsers only allow
+  over HTTPS or on localhost; over plain LAN HTTP use the on-screen controls or
+  keyboard mapping.
+- Browsers keep some shortcuts (such as Ctrl+W) for themselves; send those with
+  `nxhid.py press`.
+- Anyone on the LAN can use the web UI and TCP port while the app runs. The
+  WebSocket only accepts pages opened from the Switch's IP address, so other
+  websites cannot drive it through your browser.
+
+## Controller from the command line
+
+```sh
+python3 client/nxhid.py 192.168.1.50 pad a                 # tap A
+python3 client/nxhid.py 192.168.1.50 pad zl+zr --hold 0.5
+python3 client/nxhid.py 192.168.1.50 pad none --left=0,1 --hold 1   # left stick up for 1 s
+python3 client/nxhid.py 192.168.1.50 release                # keys, buttons and sticks
+```
+
+Buttons: `a b x y l r zl zr minus plus home capture up down left right l3 r3`.
+Stick axes run from -1 to 1 with positive Y up; write negative values as
+`--left=-1,0`.
+
+### Protocol additions
+
+`PAD <buttons:6 hex> <lx> <ly> <rx> <ry>` sets this sender's controller state;
+buttons use the Pro Controller report bits (mask `cf3fcf`) and sticks are 12-bit
+(`800` centre, `100`-`f00` full range, larger Y is up). `MODE` answers
+`MODE kvm|keyboard|controller`; `MODE kvm`, `MODE keyboard` or `MODE controller`
+switches: the reply is `OK`, then every sender is disconnected while the target
+re-detects USB, so reconnect and check `MODE` (an unknown name ends the session;
+the current mode changes nothing). The web UI has the same switch as a menu.
+
+Bulk text is typed by the Switch itself, so key timing does not depend on the
+network: `TYPE <hex>` queues up to 45 characters (hex-encoded US-layout ASCII,
+`0a` for Enter, `09` for Tab) and answers `OK`, or `FULL` when the 1024-step
+queue lacks room (retry shortly). `PACE <hold_ms> <gap_ms>` sets how long each
+key is held and the pause after it (1-1000 ms, default 20/20). A gap of `0`
+types like [CivSwitch](https://github.com/Gezine/CivSwitch)'s Pico: each key
+replaces the previous one with no release in between, released only before
+the same key again and after the text; `PACE 32 0` is the Pico's own timing
+(`nxhid.py text --pico`, or delay 0 in the web UI). `QUEUE` answers
+`QUEUE <steps left>`; `QUEUE 0` means everything was typed. A `REPORT` sent
+while text is still typing waits its turn, held like a typed key, so a final
+Enter or Alt+Enter cannot land early. `RELEASE` stops typing and resets the
+pace. `nxhid.py text` and the web UI's text box use this.
+`RELEASE` releases keys and controller. The
+browser speaks the same line protocol over a WebSocket at `/ws`, one command per
+text frame.
 
 ## Send text
 
-Replace `192.168.1.50` with your Switch IP.
+Replace `192.168.1.50` with your Switch IP. Text and `live` need a mode with a keyboard.
 
 ```sh
 # Literal text.
@@ -90,9 +170,10 @@ make test
 make package
 ```
 
-The bundle is `dist/nxhid-0.2.0.zip`. Host tests require a C compiler and local TCP
-socket access, but do not need the Switch SDK. Use the bundled `.nro` and Python
-sender together.
+The bundle is `dist/nxhid-kvm-0.3.0.zip`. Host tests require a C compiler and
+local TCP socket access, but do not need the Switch SDK. On Windows,
+`bash tools/wsl-build.sh [targets]` builds or tests inside WSL from a path
+without spaces (set `DEVKITPRO` if it is not in `~/devkitpro-root/opt/devkitpro`).
 
 ## License
 
