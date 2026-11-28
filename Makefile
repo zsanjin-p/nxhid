@@ -5,7 +5,7 @@ TARGET := nxhid-kvm
 BUILD := build
 APP_TITLE := NXHID KVM
 APP_AUTHOR := NXHID
-APP_VERSION := 0.3.0
+APP_VERSION := 0.4.0
 PYTHON ?= python3
 
 .PHONY: test clean
