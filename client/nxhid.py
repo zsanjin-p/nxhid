@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Send US-layout keyboard reports to NXHID over Wi-Fi."""
+"""Send US-layout keyboard reports and Pro Controller input to NXHID KVM over Wi-Fi."""
 
 import argparse
 import codecs
@@ -48,6 +48,14 @@ KEYS.update({
     "kp_up": 96, "kp_prior": 97, "kp_delete": 99,
     "kp_page_up": 97, "kp_page_down": 91,
 })
+# Pro Controller button bits, as in the Switch app's include/pad.h.
+PAD_BUTTONS = {
+    "y": 1 << 0, "x": 1 << 1, "b": 1 << 2, "a": 1 << 3, "r": 1 << 6, "zr": 1 << 7,
+    "minus": 1 << 8, "plus": 1 << 9, "rstick": 1 << 10, "r3": 1 << 10,
+    "lstick": 1 << 11, "l3": 1 << 11, "home": 1 << 12, "capture": 1 << 13,
+    "down": 1 << 16, "up": 1 << 17, "right": 1 << 18, "left": 1 << 19, "l": 1 << 22, "zl": 1 << 23,
+}
+STICK_CENTER, STICK_RANGE = 0x800, 0x700
 PUNCTUATION = {
     " ": (0, 44), "-": (0, 45), "=": (0, 46), "[": (0, 47), "]": (0, 48),
     "\\": (0, 49), ";": (0, 51), "'": (0, 52), "`": (0, 53),
@@ -174,6 +182,41 @@ class Client:
             raise ConnectionError("Invalid keyboard LED state from Switch")
         return value
 
+    def songs(self):
+        """Names of the songs on the Switch's SD card; the first is song 1."""
+        response = self.exchange("SONGS")
+        if not response.startswith(b"SONGS ") or not response[6:-1].isdigit():
+            raise ConnectionError("Cannot read the song list; update the Switch app.")
+        names = []
+        for number in range(1, int(response[6:-1]) + 1):
+            head = b"SONG %d " % number
+            response = self.exchange("SONG %d" % number)
+            if not response.startswith(head):
+                raise ConnectionError("The song list changed while it was being read; try again.")
+            names.append(response[len(head):-1].decode("ascii", "replace"))
+        return names
+
+    def play(self, number):
+        """Starts song `number` (1-based) on the Switch itself; it keeps playing if this session ends."""
+        response = self.exchange("PLAY %d" % number)
+        if response == b"NONE\n":
+            raise ValueError(f"There is no song {number}; 'songs' lists them")
+        if response == b"FAIL\n":
+            raise RuntimeError("The Switch could not start the song. Check that USB is connected, that the mode "
+                               "has the controller and that the .nxs file is valid; its screen says which.")
+        if response != b"OK\n":
+            raise ConnectionError("Switch closed the session or sent an unexpected reply")
+
+    def stop(self):
+        self.request("STOP")
+
+    def playing(self):
+        """(song number, elapsed ms, total ms); song number 0 when nothing plays."""
+        response = self.exchange("PLAYING").split()
+        if len(response) != 4 or response[0] != b"PLAYING" or not all(part.isdigit() for part in response[1:]):
+            raise ConnectionError("Cannot read the player state; update the Switch app.")
+        return int(response[1]), int(response[2]), int(response[3])
+
     def report(self, report):
         if len(report) != 8:
             raise ValueError("A keyboard report must be eight bytes")
@@ -198,6 +241,66 @@ class Client:
                 raise
         finally:
             self.close()
+
+
+def pad_buttons(spec):
+    """Buttons joined by +, such as zl+zr, or none."""
+    if spec.lower() == "none":
+        return 0
+    mask = 0
+    for name in spec.lower().split("+"):
+        if name not in PAD_BUTTONS:
+            raise ValueError(f"Unknown controller button {name!r}; use none or {', '.join(sorted(PAD_BUTTONS))}")
+        mask |= PAD_BUTTONS[name]
+    return mask
+
+
+def stick_position(value):
+    """X,Y with each axis from -1 to 1; positive Y is up."""
+    try:
+        x, y = (float(part) for part in value.split(","))
+    except ValueError:
+        raise argparse.ArgumentTypeError("stick position must be X,Y, each between -1 and 1") from None
+    if not (-1 <= x <= 1 and -1 <= y <= 1):
+        raise argparse.ArgumentTypeError("stick axes must be between -1 and 1")
+    return x, y
+
+
+def pad_line(buttons=0, left=(0.0, 0.0), right=(0.0, 0.0)):
+    def axis(value):
+        return round(STICK_CENTER + value * STICK_RANGE)
+    return "PAD %06x %03x %03x %03x %03x" % (buttons, axis(left[0]), axis(left[1]), axis(right[0]), axis(right[1]))
+
+
+def song_number(client, value):
+    """A song given as its number or as its name."""
+    if value.isdigit():
+        return int(value)
+    names = client.songs()
+    if value not in names:
+        raise ValueError(f"No song named {value!r} on the Switch; it has: {', '.join(names) or 'none'}")
+    return names.index(value) + 1
+
+
+def clock(ms):
+    return "%d:%02d" % divmod(ms // 1000, 60)
+
+
+def wait_for_song(client, out=None):
+    """Follows the song until it ends; Ctrl+C stops it. Polling doubles as the session heartbeat."""
+    out = out or sys.stdout
+    try:
+        while True:
+            number, elapsed, total = client.playing()
+            if not number:
+                break
+            print(f"\rplaying {number}: {clock(elapsed)} / {clock(total)}", end="", file=out, flush=True)
+            time.sleep(HEARTBEAT_INTERVAL)
+    except KeyboardInterrupt:
+        client.stop()
+        raise
+    finally:
+        print(file=out)
 
 
 def wait_with_heartbeat(client, seconds):
@@ -230,6 +333,45 @@ def send_text(client, text, delay=0.02, newline_sequence=None):
         client.report(make_report(mod, [key]))
         client.report(RELEASE)
         wait_with_heartbeat(client, delay)
+
+
+TYPE_CHUNK = 45     # Characters per TYPE line, the Switch's line limit.
+TYPE_HOLD_MS = 20   # How long the Switch holds each typed key.
+# CivSwitch's PicoSwitch: each key held 32 ms, replacing the last with no release
+# in between ("hardware-tested values; do not lower without a timing test").
+PICO_PACE = "PACE 32 0"
+
+
+def type_text(client, text, delay=0.02, newline_sequence=None, pico=False):
+    """Let the Switch type `text` itself, paced on the device rather than per network round trip."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    for char in text:
+        character_key(char)  # Validate everything first, so nothing partial is typed.
+    client.request(PICO_PACE if pico else f"PACE {TYPE_HOLD_MS} {min(max(round(delay * 1000), 1), 1000)}")
+    pieces = text.split("\n") if newline_sequence is not None else [text]
+    for index, piece in enumerate(pieces):
+        if index:
+            # Queued behind the text on the Switch, so the sequence lands in order.
+            for report in newline_sequence:
+                client.report(report)
+                wait_with_heartbeat(client, SEQUENCE_HOLD)
+                client.report(RELEASE)
+        for start in range(0, len(piece), TYPE_CHUNK):
+            line = "TYPE " + piece[start:start + TYPE_CHUNK].encode("ascii").hex()
+            response = client.exchange(line)
+            while response == b"FULL\n":
+                wait_with_heartbeat(client, 0.1)
+                response = client.exchange(line)
+            if response != b"OK\n":
+                raise ConnectionError("Switch refused the text; check USB status and that it runs NXHID KVM 0.3+")
+    # Exiting sends RELEASE, which would cancel whatever is still queued.
+    while True:
+        response = client.exchange("QUEUE")
+        if response == b"QUEUE 0\n":
+            return
+        if not response.startswith(b"QUEUE "):
+            raise ConnectionError("Switch stopped typing; check USB status")
+        time.sleep(0.05)
 
 
 def stream_text(client, stream, delay=0.02, newline_sequence=None):
@@ -456,7 +598,7 @@ def live(host, port):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("host", help="Switch Wi-Fi IPv4 address shown in NXHID")
+    parser.add_argument("host", help="Switch Wi-Fi IPv4 address shown in NXHID KVM")
     parser.add_argument("--port", type=int, default=PORT)
     commands = parser.add_subparsers(dest="command", required=True)
     text = commands.add_parser("text", help="Type US-layout ASCII text")
@@ -465,11 +607,26 @@ def main(argv=None):
     text.add_argument("--delay", type=float, default=0.02, help="Seconds after each character or newline sequence step (default 0.02)")
     text.add_argument("--newline-sequence", type=parse_sequence, metavar="CHORDS",
                       help='Replace each newline with a comma-separated key sequence, e.g. "ENTER,HOME,CTRL+DELETE"')
+    text.add_argument("--pico", action="store_true",
+                      help="Type like CivSwitch's Pico: 32 ms per key, no release between different keys "
+                           "(overrides --delay; needs a value or --file)")
     press = commands.add_parser("press", help="Press a chord, such as ctrl+alt+delete")
     press.add_argument("chord")
     press.add_argument("--hold", type=float, default=SEQUENCE_HOLD, help="Seconds to hold the chord (default 0.05)")
+    pad = commands.add_parser("pad", help="Press Pro Controller buttons and hold sticks, such as zl+zr")
+    pad.add_argument("buttons", help="Buttons joined by +, or none: " + ", ".join(sorted(PAD_BUTTONS)))
+    pad.add_argument("--left", type=stick_position, default=(0.0, 0.0), metavar="X,Y",
+                     help="Left stick, each axis -1..1, positive Y up; write --left=-1,0 for negative X")
+    pad.add_argument("--right", type=stick_position, default=(0.0, 0.0), metavar="X,Y", help="Right stick, as --left")
+    pad.add_argument("--hold", type=float, default=0.1, help="Seconds to hold (default 0.1)")
+    commands.add_parser("songs", help="List the songs stored on the Switch's SD card")
+    play = commands.add_parser("play", help="Play a stored song on the Switch itself (no Wi-Fi timing involved)")
+    play.add_argument("song", help="Song number or name, as listed by 'songs'")
+    play.add_argument("--wait", action="store_true", help="Stay connected and show progress until it ends; Ctrl+C stops it")
+    commands.add_parser("stop", help="Stop the song that is playing")
+    commands.add_parser("playing", help="Show which song plays and how far it is")
     commands.add_parser("live", help="Forward keys typed into a focused desktop window (requires Tk)")
-    commands.add_parser("release", help="Release all keys")
+    commands.add_parser("release", help="Release all keys, buttons and sticks")
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
         parser.error("port must be between 1 and 65535")
@@ -484,11 +641,17 @@ def main(argv=None):
                 value = args.file.read_text(encoding="utf-8")
             elif args.value is not None:
                 value = args.value
+            if args.pico and value is None:
+                parser.error("--pico needs the text as a value or --file, not streamed stdin")
             if value is not None:
                 for char in value:
                     character_key(char)
         if args.command == "press":
             report = chord_report(args.chord)
+            if not 0 <= args.hold <= 60:
+                parser.error("hold must be between 0 and 60 seconds")
+        if args.command == "pad":
+            buttons = pad_buttons(args.buttons)
             if not 0 <= args.hold <= 60:
                 parser.error("hold must be between 0 and 60 seconds")
         if args.command == "live":
@@ -499,11 +662,27 @@ def main(argv=None):
                     if value is None:
                         stream_text(client, sys.stdin, args.delay, args.newline_sequence)
                     else:
-                        send_text(client, value, args.delay, args.newline_sequence)
+                        type_text(client, value, args.delay, args.newline_sequence, args.pico)
                 elif args.command == "press":
                     client.report(report)
                     wait_with_heartbeat(client, args.hold)
                     client.report(RELEASE)
+                elif args.command == "pad":
+                    client.request(pad_line(buttons, args.left, args.right))
+                    wait_with_heartbeat(client, args.hold)
+                    client.request(pad_line())
+                elif args.command == "songs":
+                    for number, name in enumerate(client.songs(), 1):
+                        print(f"{number:3d}  {name}")
+                elif args.command == "play":
+                    client.play(song_number(client, args.song))
+                    if args.wait:
+                        wait_for_song(client)
+                elif args.command == "stop":
+                    client.stop()
+                elif args.command == "playing":
+                    number, elapsed, total = client.playing()
+                    print("nothing is playing" if not number else f"song {number}: {clock(elapsed)} / {clock(total)}")
                 else:
                     client.request("RELEASE")
         return 0
