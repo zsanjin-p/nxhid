@@ -1,4 +1,6 @@
 #include "usb_keyboard.h"
+#include "usb_control.h"
+#include "usb_device.h"
 #include <string.h>
 
 #ifndef NXHID_USB_VID
@@ -27,7 +29,7 @@ static const u8 hid_descriptor[] = {
 };
 static UsbDsInterface *interface;
 static UsbDsEndpoint *endpoint;
-static bool initialized, was_ready;
+static bool initialized, owns_device, was_ready;
 static Result fault;
 static bool input_pending, release_pending, input_is_release;
 static u32 input_id;
@@ -38,26 +40,21 @@ static u8 last_report[8], idle_rate, protocol, leds;
 static u64 last_sent;
 
 enum {
-    CONTROL_TIMEOUT_NS = 500000000,
     REPORT_TIMEOUT_MS = 250,
     EVENT_POLL_NS = 1000000,
 };
 
+static const UsbIdentity identity = {
+    NXHID_USB_VID, NXHID_USB_PID, 0x0100, "NXHID", "NXHID Wi-Fi Keyboard", NULL
+};
+
 static u64 milliseconds(void) { return armTicksToNs(armGetSystemTick()) / 1000000; }
-static Result io_error(void) { return MAKERESULT(Module_Libnx, LibnxError_IoError); }
 static Result remember_error(Result rc) {
     if (R_FAILED(rc)) fault = rc;
     return rc;
 }
 
-// Resetting an event that is not signaled fails with InvalidState; that is not a fault.
-static Result clear_event(Event *event) {
-    Result rc = eventClear(event);
-    return rc == KERNELRESULT(InvalidState) ? 0 : rc;
-}
-
-void usb_keyboard_exit(void) {
-    if (initialized) usbDsExit(); // Cancels transfers before buffers can be reused.
+void usb_keyboard_detach(void) {
     initialized = was_ready = false;
     input_pending = release_pending = input_is_release = false;
     fault = 0;
@@ -67,46 +64,36 @@ void usb_keyboard_exit(void) {
     endpoint = NULL;
 }
 
+void usb_keyboard_exit(void) {
+    if (owns_device) usb_device_end();
+    owns_device = false;
+    usb_keyboard_detach();
+}
+
 Result usb_keyboard_init(void) {
     if (initialized) return MAKERESULT(Module_Libnx, LibnxError_AlreadyInitialized);
-    if (hosversionBefore(5, 0, 0)) return MAKERESULT(Module_Libnx, LibnxError_IncompatSysVer);
-    Result rc = usbDsInitialize();
+    Result rc = usb_device_begin(&identity);
     if (R_FAILED(rc)) return rc;
-    initialized = true;
+    owns_device = true;
+    rc = usb_keyboard_attach(0, 0x81);
+    if (R_SUCCEEDED(rc)) rc = usb_device_enable();
+    if (R_FAILED(rc)) usb_keyboard_exit();
+    return rc;
+}
+
+Result usb_keyboard_attach(u8 index, u8 address) {
+    if (initialized) return MAKERESULT(Module_Libnx, LibnxError_AlreadyInitialized);
+    Result rc;
 #define TRY(expr) do { rc = (expr); if (R_FAILED(rc)) goto fail; } while (0)
-    TRY(usbDsClearDeviceData());
-    u8 language, manufacturer, product;
-    const u16 langs[] = {0x0409};
-    TRY(usbDsAddUsbLanguageStringDescriptor(&language, langs, 1));
-    TRY(usbDsAddUsbStringDescriptor(&manufacturer, "NXHID"));
-    TRY(usbDsAddUsbStringDescriptor(&product, "NXHID Wi-Fi Keyboard"));
-    struct usb_device_descriptor device = {
-        .bLength = USB_DT_DEVICE_SIZE, .bDescriptorType = USB_DT_DEVICE,
-        .bcdUSB = 0x0200, .bMaxPacketSize0 = 64,
-        .idVendor = NXHID_USB_VID, .idProduct = NXHID_USB_PID,
-        .bcdDevice = 0x0100, .iManufacturer = manufacturer, .iProduct = product,
-        .bNumConfigurations = 1
-    };
-    TRY(usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_Full, &device));
-    TRY(usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_High, &device));
-    device.bcdUSB = 0x0300;
-    device.bMaxPacketSize0 = 9;
-    TRY(usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_Super, &device));
-    const u8 bos[] = {
-        5,USB_DT_BOS,22,0,2,
-        7,USB_DT_DEVICE_CAPABILITY,2,2,0,0,0,
-        10,USB_DT_DEVICE_CAPABILITY,3,0,0x0e,0,1,0,0,0
-    };
-    TRY(usbDsSetBinaryObjectStore(bos, sizeof(bos)));
-    TRY(usbDsRegisterInterfaceEx(&interface, 0));
+    TRY(usbDsRegisterInterfaceEx(&interface, index));
     struct usb_interface_descriptor intf = {
         .bLength = USB_DT_INTERFACE_SIZE, .bDescriptorType = USB_DT_INTERFACE,
-        .bInterfaceNumber = 0, .bNumEndpoints = 1,
+        .bInterfaceNumber = index, .bNumEndpoints = 1,
         .bInterfaceClass = USB_CLASS_HID, .bInterfaceSubClass = 1, .bInterfaceProtocol = 1
     };
     struct usb_endpoint_descriptor ep = {
         .bLength = USB_DT_ENDPOINT_SIZE, .bDescriptorType = USB_DT_ENDPOINT,
-        .bEndpointAddress = 0x81, .bmAttributes = USB_TRANSFER_TYPE_INTERRUPT,
+        .bEndpointAddress = address, .bmAttributes = USB_TRANSFER_TYPE_INTERRUPT,
         .wMaxPacketSize = 8, .bInterval = 10
     };
     struct usb_ss_endpoint_companion_descriptor companion = {
@@ -121,19 +108,19 @@ Result usb_keyboard_init(void) {
         if (speed == UsbDeviceSpeed_Super)
             TRY(usbDsInterface_AppendConfigurationData(interface, speed, &companion, sizeof(companion)));
     }
-    TRY(usbDsInterface_RegisterEndpoint(interface, &endpoint, 0x81));
+    TRY(usbDsInterface_RegisterEndpoint(interface, &endpoint, address));
     TRY(usbDsInterface_EnableInterface(interface));
+#undef TRY
     memset(last_report, 0, sizeof(last_report));
     idle_rate = leds = 0;
     protocol = 1;
     last_sent = milliseconds();
     was_ready = false;
     release_pending = true;
-    TRY(usbDsEnable());
-#undef TRY
+    initialized = true;
     return 0;
 fail:
-    usb_keyboard_exit();
+    usb_keyboard_detach();
     return rc;
 }
 
@@ -147,44 +134,23 @@ uint8_t usb_keyboard_leds(void) { return leds; }
 
 // Each control stage is bounded; the public entry points latch failures until exit.
 static Result control_stage(bool in, size_t size) {
-    Event *event = in ? &interface->CtrlInCompletionEvent : &interface->CtrlOutCompletionEvent;
-    Result rc = clear_event(event);
-    if (R_FAILED(rc)) return rc;
-    u32 id, transferred;
-    rc = in ? usbDsInterface_CtrlInPostBufferAsync(interface, control_buffer, size, &id)
-            : usbDsInterface_CtrlOutPostBufferAsync(interface, control_buffer, size, &id);
-    if (R_FAILED(rc)) return rc;
-    rc = eventWait(event, CONTROL_TIMEOUT_NS);
-    if (R_FAILED(rc)) return rc;
-    rc = clear_event(event);
-    if (R_FAILED(rc)) return rc;
-    UsbDsReportData reports;
-    rc = in ? usbDsInterface_GetCtrlInReportData(interface, &reports)
-            : usbDsInterface_GetCtrlOutReportData(interface, &reports);
-    if (R_FAILED(rc)) return rc;
-    rc = usbDsParseReportData(&reports, id, NULL, &transferred);
-    if (R_FAILED(rc)) return rc;
-    if (!in && size) armDCacheFlush(control_buffer, size);
-    return transferred == size ? 0 : io_error();
+    return usb_control_stage(interface, control_buffer, in, size);
 }
 
 static Result control_reply(const void *data, size_t size, u16 requested) {
-    if (!requested) return usbDsInterface_StallCtrl(interface);
-    if (size > requested) size = requested;
-    memcpy(control_buffer, data, size);
-    Result rc = control_stage(true, size);
-    return R_FAILED(rc) ? rc : control_stage(false, 0);
+    return usb_control_reply(interface, control_buffer, data, size, requested);
 }
 
 static Result service_setup(void) {
     Result rc = eventWait(&interface->SetupEvent, 0);
     if (rc == KERNELRESULT(TimedOut)) return 0;
     if (R_FAILED(rc)) return rc;
-    rc = clear_event(&interface->SetupEvent);
+    rc = usb_clear_event(&interface->SetupEvent);
     if (R_FAILED(rc)) return rc;
     struct usb_control_setup s;
     rc = usbDsInterface_GetSetupPacket(interface, &s, sizeof(s));
     if (R_FAILED(rc)) return rc;
+    if (usb_setup_for_other_interface(&s, interface)) return 0;
     if (s.wIndex != interface->interface_index) return usbDsInterface_StallCtrl(interface);
     const u8 zero[2] = {0};
     if (s.bmRequestType == 0x81 && s.bRequest == USB_REQUEST_GET_STATUS && s.wValue == 0 && s.wLength == 2)
@@ -239,15 +205,15 @@ static Result read_state(UsbState *state) {
     } else if (*state == UsbState_Configured) {
         was_ready = true;
     } else if (was_ready) {
-        return io_error(); // A reset or unplug needs a fresh session, unlike suspend.
+        return usb_io_error(); // A reset or unplug needs a fresh session, unlike suspend.
     }
     return 0;
 }
 
 static Result start_input(const u8 report[8], bool release) {
     // No writes to this DMA buffer until its matching completion has been consumed.
-    if (input_pending) return io_error();
-    Result rc = clear_event(&endpoint->CompletionEvent);
+    if (input_pending) return usb_io_error();
+    Result rc = usb_clear_event(&endpoint->CompletionEvent);
     if (R_FAILED(rc)) return rc;
     memcpy(input_buffer, report, 8);
     rc = usbDsEndpoint_PostBufferAsync(endpoint, input_buffer, 8, &input_id);
@@ -262,7 +228,7 @@ static Result poll_input(u64 timeout) {
     Result rc = eventWait(&endpoint->CompletionEvent, timeout);
     if (rc == KERNELRESULT(TimedOut)) return 0;
     if (R_FAILED(rc)) return rc;
-    rc = clear_event(&endpoint->CompletionEvent);
+    rc = usb_clear_event(&endpoint->CompletionEvent);
     if (R_FAILED(rc)) return rc;
     UsbDsReportData reports;
     rc = usbDsEndpoint_GetReportData(endpoint, &reports);
@@ -271,7 +237,7 @@ static Result poll_input(u64 timeout) {
     rc = usbDsParseReportData(&reports, input_id, NULL, &transferred);
     if (rc == MAKERESULT(Module_Libnx, LibnxError_NotFound)) return 0;
     if (R_FAILED(rc)) return rc;
-    if (transferred != 8) return io_error();
+    if (transferred != 8) return usb_io_error();
     input_pending = false;
     if (input_is_release) release_pending = false;
     last_sent = milliseconds();
@@ -286,7 +252,7 @@ static Result wait_input(void) {
         UsbState state;
         rc = read_state(&state);
         if (R_FAILED(rc)) return rc;
-        if (state != UsbState_Configured) return io_error();
+        if (state != UsbState_Configured) return usb_io_error();
         if (!input_pending) return 0;
         if (milliseconds() >= deadline) return KERNELRESULT(TimedOut);
         rc = service_setup();
@@ -302,7 +268,7 @@ static Result write_report(const uint8_t report[8]) {
     bool release = !memcmp(report, (const u8[8]){0}, 8);
     // server_drop releases keys while suspended; send that release after resume.
     if (state == UsbState_Suspended && release) return 0;
-    if (state != UsbState_Configured) return io_error();
+    if (state != UsbState_Configured) return usb_io_error();
     rc = wait_input();
     if (R_FAILED(rc)) return rc;
     if (release_pending && !release) {

@@ -8,6 +8,42 @@ static int unhex(char c) {
     return -1;
 }
 
+// Exactly `digits` hex digits; -1 on anything else.
+static long hex_field(const char *text, int digits) {
+    long value = 0;
+    for (int i = 0; i < digits; i++) {
+        int nibble = unhex(text[i]);
+        if (nibble < 0) return -1;
+        value = value << 4 | nibble;
+    }
+    return value;
+}
+
+// PAD <buttons:6> <lx:3> <ly:3> <rx:3> <ry:3>
+static bool parse_pad(const char *line, PadInput *pad) {
+    static const int digits[5] = {6, 3, 3, 3, 3};
+    long values[5];
+    const char *field = line + 4;
+    for (int i = 0; i < 5; i++) {
+        if (i && *field++ != ' ') return false;
+        values[i] = hex_field(field, digits[i]);
+        if (values[i] < 0) return false;
+        field += digits[i];
+    }
+    if (values[0] & ~(long)PAD_BUTTON_MASK) return false;
+    *pad = (PadInput){(uint32_t)values[0], (uint16_t)values[1], (uint16_t)values[2],
+                      (uint16_t)values[3], (uint16_t)values[4]};
+    return true;
+}
+
+// 1-4 decimal digits in min..PACE_MAX_MS, ending at `end`; -1 on anything else.
+static int pace_field(const char *text, char end, int min, const char **next) {
+    int value = 0, digits = 0;
+    while (*text >= '0' && *text <= '9' && digits < 4) value = value * 10 + (*text++ - '0'), digits++;
+    *next = text + 1;
+    return digits && *text == end && value >= min && value <= PACE_MAX_MS ? value : -1;
+}
+
 Command protocol_parse(const char *line) {
     Command cmd = {0};
     size_t len = strlen(line);
@@ -15,8 +51,36 @@ Command protocol_parse(const char *line) {
         cmd.type = CMD_PING;
     } else if (!strcmp(line, "LEDS")) {
         cmd.type = CMD_LEDS;
+    } else if (!strcmp(line, "MODE")) {
+        cmd.type = CMD_MODE;
+    } else if (len > 5 && len - 5 < sizeof(cmd.mode) && !memcmp(line, "MODE ", 5)) {
+        for (size_t i = 5; i < len; i++)
+            if (line[i] < 'a' || line[i] > 'z') return (Command){0};
+        memcpy(cmd.mode, line + 5, len - 5);
+        cmd.type = CMD_SET_MODE;
     } else if (!strcmp(line, "RELEASE")) {
-        cmd.type = CMD_REPORT;
+        cmd.type = CMD_RELEASE;
+    } else if (!strcmp(line, "QUEUE")) {
+        cmd.type = CMD_QUEUE;
+    } else if (len > 5 && !memcmp(line, "TYPE ", 5) && (len - 5) % 2 == 0 && (len - 5) / 2 <= TYPE_TEXT_MAX) {
+        cmd.text_size = (uint8_t)((len - 5) / 2);
+        for (size_t i = 0; i < cmd.text_size; i++) {
+            int hi = unhex(line[5 + 2*i]), lo = unhex(line[6 + 2*i]);
+            if (hi < 0 || lo < 0) return (Command){0};
+            cmd.text[i] = (uint8_t)((hi << 4) | lo);
+        }
+        cmd.type = CMD_TYPE;
+    } else if (!memcmp(line, "PACE ", 5)) {
+        const char *next;
+        int hold = pace_field(line + 5, ' ', 1, &next);
+        int gap = hold < 0 ? -1 : pace_field(next, '\0', 0, &next); // Gap 0: Pico-style rollover.
+        if (gap < 0) return (Command){0};
+        cmd.hold_ms = (uint16_t)hold;
+        cmd.gap_ms = (uint16_t)gap;
+        cmd.type = CMD_PACE;
+    } else if (len == 26 && !memcmp(line, "PAD ", 4)) {
+        if (!parse_pad(line, &cmd.pad)) return (Command){0};
+        cmd.type = CMD_PAD;
     } else if (len == 23 && !memcmp(line, "REPORT ", 7)) {
         for (int i = 0; i < 8; i++) {
             int hi = unhex(line[7 + 2*i]), lo = unhex(line[8 + 2*i]);
@@ -34,4 +98,3 @@ Command protocol_parse(const char *line) {
     }
     return cmd;
 }
-

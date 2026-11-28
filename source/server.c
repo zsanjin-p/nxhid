@@ -21,7 +21,7 @@ void server_drop(Server *s) {
     s->client = -1;
     s->used = s->output_size = s->output_sent = 0;
     s->peer[0] = 0;
-    if (release) s->write_report((const uint8_t[8]){0});
+    if (release) commands_release(s->commands, s->sender);
 }
 
 void server_close(Server *s) {
@@ -30,8 +30,8 @@ void server_close(Server *s) {
     s->listener = -1;
 }
 
-bool server_init(Server *s, uint16_t port, ReportWriter writer, LedReader reader) {
-    *s = (Server){.listener = -1, .client = -1, .write_report = writer, .read_leds = reader};
+bool server_init(Server *s, uint16_t port, Commands *commands, Sender sender) {
+    *s = (Server){.listener = -1, .client = -1, .commands = commands, .sender = sender};
     s->listener = socket(AF_INET, SOCK_STREAM, 0);
     if (s->listener < 0) return false;
     int yes = 1;
@@ -54,22 +54,17 @@ static void reply(Server *s, const char *text) {
 
 static void command(Server *s, uint64_t now) {
     s->line[s->used] = 0;
-    Command c = protocol_parse(s->line);
     s->used = 0;
-    if (c.type == CMD_PING) {
-        reply(s, "OK\n");
-    } else if (c.type == CMD_LEDS) {
-        char response[16];
-        snprintf(response, sizeof(response), "LEDS %02x\n", s->read_leds() & 0x1f);
-        reply(s, response);
-    } else if (c.type == CMD_REPORT && s->write_report(c.report)) {
-        s->reports++;
-        reply(s, "OK\n");
-    } else {
+    char response[sizeof(s->output)];
+    CommandResult result = commands_run(s->commands, s->sender, s->line, response, sizeof(response) - 1);
+    if (result == COMMAND_DROP) {
         // Invalid input or failed USB delivery invalidates the whole session.
         server_drop(s);
         return;
     }
+    if (result == COMMAND_INPUT) s->reports++;
+    strcat(response, "\n");
+    reply(s, response);
     s->last_activity = now;
 }
 
